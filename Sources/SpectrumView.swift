@@ -166,7 +166,9 @@ struct ClassicVisualizerView: View {
                                         cos(spatialPhase * 2.4 + 1.2) * 0.3 +
                                         sin(spatialPhase * 0.8 + 0.4) * 0.2 +
                                         cos(spatialPhase * 1.9 + 1.5) * 0.15
-                    let rightDynamic = abs(rightWaveShape * (0.3 + Double(localFreq) * 2.5) * (0.5 + sin(wavePhase * 1.4 + Double(i) * 0.12) + cos(wavePhase * 1.9) * 0.4) * randomVariation)
+                    let rightFreqScale = 0.3 + Double(localFreq) * 2.5
+                    let rightTimeMod = 0.5 + sin(wavePhase * 1.4 + Double(i) * 0.12) + cos(wavePhase * 1.9) * 0.4
+                    let rightDynamic = abs(rightWaveShape * rightFreqScale * rightTimeMod * randomVariation)
                     
                     // Much more aggressive amplitude scaling
                     let leftAmp = min(CGFloat(leftDynamic) * canvasSize.height * 0.5, canvasSize.height / 2 - 1)

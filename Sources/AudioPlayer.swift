@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import Combine
 import MediaPlayer
+import Accelerate
 
 class AudioPlayer: NSObject, ObservableObject {
     static let shared = AudioPlayer()
@@ -24,8 +25,21 @@ class AudioPlayer: NSObject, ObservableObject {
     private var eqNode: AVAudioUnitEQ?
     private var timer: Timer?
     private var shouldAutoAdvance = true
+    private var scheduleGeneration = 0
+    private var seekTimeOffset: TimeInterval = 0
     private let audioQueue = DispatchQueue(label: "com.winamp.audio", qos: .userInteractive)
+
+    // FFT / spectrum analysis
+    private var fftSetup: FFTSetup?
+    private let fftSize = 1024
+    private var hannWindow: [Float] = []
+    private var tapInstalled = false
     
+    deinit {
+        audioEngine?.mainMixerNode.removeTap(onBus: 0)
+        if let setup = fftSetup { vDSP_destroy_fftsetup(setup) }
+    }
+
     override init() {
         super.init()
         setupAudioEngine()
@@ -64,6 +78,9 @@ class AudioPlayer: NSObject, ObservableObject {
         } catch {
             // Failed to start audio engine
         }
+
+        setupFFT()
+        installAudioTap()
     }
     
     private func setupRemoteCommands() {
@@ -257,11 +274,18 @@ class AudioPlayer: NSObject, ObservableObject {
             
             // Re-enable auto-advance
             self.shouldAutoAdvance = true
-            
+
+            // Playing from the beginning — no seek offset
+            self.seekTimeOffset = 0
+
+            // Capture generation so stale completions from seek() don't fire
+            let generation = self.scheduleGeneration
+
             // Schedule the entire file
             player.scheduleFile(file, at: nil) { [weak self] in
                 DispatchQueue.main.async {
-                    self?.handleTrackCompletion()
+                    guard let self = self, self.scheduleGeneration == generation else { return }
+                    self.handleTrackCompletion()
                 }
             }
             
@@ -317,15 +341,28 @@ class AudioPlayer: NSObject, ObservableObject {
     func seek(to time: TimeInterval) {
         guard let file = audioFile,
               let player = playerNode else { return }
-        
+
         let wasPlaying = isPlaying
-        stop()
-        
+
+        // Increment generation BEFORE stopping so the stale scheduleFile completion
+        // handler (queued async on main) sees a mismatched generation and no-ops.
+        scheduleGeneration += 1
+        let generation = scheduleGeneration
+
+        // Stop the player node directly — avoid calling self.stop() which would
+        // wrongly reset shouldAutoAdvance and currentTime.
+        player.stop()
+        isPlaying = false
+        stopTimer()
+
         let sampleRate = file.fileFormat.sampleRate
         let startFrame = AVAudioFramePosition(time * sampleRate)
-        
+
         guard startFrame < file.length else { return }
-        
+
+        shouldAutoAdvance = true
+        seekTimeOffset = time
+
         player.scheduleSegment(
             file,
             startingFrame: startFrame,
@@ -333,16 +370,18 @@ class AudioPlayer: NSObject, ObservableObject {
             at: nil
         ) { [weak self] in
             DispatchQueue.main.async {
-                self?.handleTrackCompletion()
+                guard let self = self, self.scheduleGeneration == generation else { return }
+                self.handleTrackCompletion()
             }
         }
-        
+
         currentTime = time
-        
+
         if wasPlaying {
             player.play()
             isPlaying = true
             startTimer()
+            updateNowPlayingInfo()
         }
     }
     
@@ -375,7 +414,7 @@ class AudioPlayer: NSObject, ObservableObject {
               let file = audioFile else { return }
         
         let sampleRate = file.fileFormat.sampleRate
-        currentTime = Double(playerTime.sampleTime) / sampleRate
+        currentTime = seekTimeOffset + Double(playerTime.sampleTime) / sampleRate
         
         // Update current lyric based on playback time
         updateCurrentLyric()
@@ -396,13 +435,101 @@ class AudioPlayer: NSObject, ObservableObject {
     }
     
     private func updateSpectrum() {
-        // Simulate spectrum data for visualization
-        // In a production app, you'd use AVAudioEngine tap to get real FFT data
-        spectrumData = (0..<20).map { _ in
-            isPlaying ? Float.random(in: 0...1) : 0
+        // Real spectrum data is pushed by the audio tap via analyzeBuffer().
+        // When not playing, zero the display so bars drop to the baseline.
+        if !isPlaying {
+            spectrumData = Array(repeating: 0, count: 20)
         }
     }
     
+    // MARK: - FFT spectrum analysis
+
+    private func setupFFT() {
+        let log2n = vDSP_Length(log2(Float(fftSize)))
+        fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
+        hannWindow = [Float](repeating: 0, count: fftSize)
+        vDSP_hann_window(&hannWindow, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
+    }
+
+    private func installAudioTap() {
+        guard let engine = audioEngine, !tapInstalled else { return }
+        let mixerNode = engine.mainMixerNode
+        let format = mixerNode.outputFormat(forBus: 0)
+        mixerNode.installTap(onBus: 0, bufferSize: AVAudioFrameCount(fftSize), format: format) { [weak self] buffer, _ in
+            self?.analyzeBuffer(buffer)
+        }
+        tapInstalled = true
+    }
+
+    private func analyzeBuffer(_ buffer: AVAudioPCMBuffer) {
+        guard isPlaying,
+              let fftSetup = fftSetup,
+              let channelData = buffer.floatChannelData,
+              Int(buffer.frameLength) >= fftSize else { return }
+
+        let halfN = fftSize / 2
+
+        // Mix to mono
+        var signal = [Float](repeating: 0, count: fftSize)
+        if Int(buffer.format.channelCount) >= 2 {
+            vDSP_vadd(channelData[0], 1, channelData[1], 1, &signal, 1, vDSP_Length(fftSize))
+            var half: Float = 0.5
+            vDSP_vsmul(signal, 1, &half, &signal, 1, vDSP_Length(fftSize))
+        } else {
+            signal = Array(UnsafeBufferPointer(start: channelData[0], count: fftSize))
+        }
+
+        // Apply Hann window
+        vDSP_vmul(signal, 1, hannWindow, 1, &signal, 1, vDSP_Length(fftSize))
+
+        // Pack real signal into split-complex and run real FFT
+        var realPart = [Float](repeating: 0, count: halfN)
+        var imagPart = [Float](repeating: 0, count: halfN)
+        var magnitudes = [Float](repeating: 0, count: halfN)
+
+        realPart.withUnsafeMutableBufferPointer { realBuf in
+            imagPart.withUnsafeMutableBufferPointer { imagBuf in
+                var split = DSPSplitComplex(realp: realBuf.baseAddress!, imagp: imagBuf.baseAddress!)
+                signal.withUnsafeBytes { rawBytes in
+                    vDSP_ctoz(rawBytes.baseAddress!.assumingMemoryBound(to: DSPComplex.self),
+                               2, &split, 1, vDSP_Length(halfN))
+                }
+                let log2n = vDSP_Length(log2(Float(fftSize)))
+                vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
+                vDSP_zvmags(&split, 1, &magnitudes, 1, vDSP_Length(halfN))
+            }
+        }
+
+        // Normalise power: divide by N² so a full-scale signal ≈ 0 dB
+        var scale: Float = 1.0 / (Float(fftSize) * Float(fftSize))
+        vDSP_vsmul(magnitudes, 1, &scale, &magnitudes, 1, vDSP_Length(halfN))
+
+        // Map FFT bins to 20 log-spaced bands
+        // logMin is clamped to the lowest resolvable FFT frequency (bin 1),
+        // since sub-bin ranges produce empty bars.
+        let sampleRate = Float(buffer.format.sampleRate)
+        let freqPerBin = sampleRate / Float(fftSize)
+        let logMin = log10(max(Float(20), freqPerBin))
+        let logMax = log10(min(Float(20_000), sampleRate / 2))
+
+        var bands = [Float](repeating: 0, count: 20)
+        for i in 0..<20 {
+            let lowFreq  = pow(10, logMin + (logMax - logMin) * Float(i)     / 20.0)
+            let highFreq = pow(10, logMin + (logMax - logMin) * Float(i + 1) / 20.0)
+            let lowBin   = max(1, Int(lowFreq  / freqPerBin))
+            let highBin  = min(Int(highFreq / freqPerBin), halfN - 1)
+            guard lowBin <= highBin else { continue }
+            let peak = magnitudes[lowBin...highBin].max() ?? 0
+            // Map to 0-1 using a -50 dB floor (with 1/N² normalization, 0 dB = full scale)
+            let db = 10.0 * log10(max(peak, 1e-9))
+            bands[i] = max(0, min(1, (db + 50.0) / 50.0))
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            self?.spectrumData = bands
+        }
+    }
+
     private func handleTrackCompletion() {
         isPlaying = false
         stopTimer()
